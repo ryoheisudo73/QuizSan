@@ -15,7 +15,13 @@ import {
 // Base64 は約1.33倍に膨らむため、ファイル単体の上限は 14MB に抑えている。
 const MAX_FILE_MB = 14;
 const MAX_PAGES = 10;
-const GEMINI_MODEL = "gemini-2.5-flash";
+const MIN_QUESTIONS = 1;
+const MAX_QUESTIONS = 50; // 多すぎるとAIの出力が長くなり、途中で切れやすくなる
+const COMPREHENSIVE_MAX = 100; // 「網羅的に」選択時の上限（出力が途中で切れないための安全弁）
+const GEMINI_MODEL = "gemini-3.5-flash";
+const UPLOAD_TIMEOUT_MS = 30_000;
+const GEMINI_TIMEOUT_MS = 180_000;
+const SAVE_TIMEOUT_MS = 20_000;
 const PDFJS_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs";
 const PDFJS_WORKER_URL = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs";
 
@@ -29,6 +35,9 @@ let db, storage, auth, GEMINI_API_KEY;
 try {
   ({ db, storage, auth, GEMINI_API_KEY } = await import("./firebase-config.js"));
   if (!auth) throw new Error("firebase-config.js で auth がエクスポートされていません。");
+  // 既定では失敗時に最大10分リトライし続けて固まって見えるため、短くする
+  storage.maxUploadRetryTime = UPLOAD_TIMEOUT_MS;
+  storage.maxOperationRetryTime = UPLOAD_TIMEOUT_MS;
 } catch (err) {
   showFatal(
     "Firebase の設定を読み込めませんでした。\n" +
@@ -162,10 +171,14 @@ function renderQuizList() {
     const play = el("button", "btn btn-primary btn-sm", "挑戦する");
     play.type = "button";
     play.addEventListener("click", () => startQuiz(q));
+    const pdf = el("button", "btn btn-ghost btn-sm", "PDF");
+    pdf.type = "button";
+    pdf.title = "問題と解答・解説をPDFで出力";
+    pdf.addEventListener("click", () => exportPdf(q));
     const del = el("button", "btn btn-danger btn-sm", "削除");
     del.type = "button";
     del.addEventListener("click", () => deleteQuiz(q));
-    actions.append(play, del);
+    actions.append(play, pdf, del);
     card.append(actions);
 
     list.append(card);
@@ -205,6 +218,44 @@ async function deleteQuiz(quiz) {
 // ---------- 作成画面 ----------
 $("limit-note").textContent = `上限 ${MAX_FILE_MB}MB / ${MAX_PAGES}ページ以内`;
 
+// 問題数：任意の数を入力、またはプリセットで選択
+const countInput = $("count-input");
+countInput.min = MIN_QUESTIONS;
+countInput.max = MAX_QUESTIONS;
+let comprehensive = false; // 「網羅的に」：問題数をAIに任せ、PDFの要点をすべて出題する
+
+// 問題数を返す。網羅モードなら "all"、不正な入力なら null
+function readCount() {
+  if (comprehensive) return "all";
+  const n = Number(countInput.value);
+  return Number.isInteger(n) && n >= MIN_QUESTIONS && n <= MAX_QUESTIONS ? n : null;
+}
+function syncCountUI() {
+  const n = readCount();
+  for (const b of $("count-presets").children) {
+    const active = b.dataset.count === "all" ? comprehensive : !comprehensive && Number(b.dataset.count) === n;
+    b.classList.toggle("active", active);
+    if (b.dataset.count === "all") b.setAttribute("aria-pressed", String(comprehensive));
+  }
+  countInput.disabled = comprehensive;
+  $("count-note").textContent = comprehensive
+    ? `PDFの重要事項（赤字があればすべての赤字）を漏れなく出題します。問題数はAIが決めます（最大${COMPREHENSIVE_MAX}問）`
+    : `${MIN_QUESTIONS}〜${MAX_QUESTIONS}問の範囲で指定できます`;
+  $("btn-generate").disabled = !state.file || n == null;
+}
+$("count-presets").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-count]");
+  if (!b) return;
+  if (b.dataset.count === "all") {
+    comprehensive = !comprehensive;
+  } else {
+    comprehensive = false;
+    countInput.value = b.dataset.count;
+  }
+  syncCountUI();
+});
+countInput.addEventListener("input", syncCountUI);
+
 $("btn-new").addEventListener("click", () => {
   resetCreateForm();
   show("create");
@@ -235,13 +286,14 @@ $("btn-clear-file").addEventListener("click", (e) => {
 
 function resetCreateForm() {
   state.file = null;
+  comprehensive = false;
   $("create-form").reset();
   $("file-input").value = "";
   $("dropzone-body").hidden = false;
   $("file-info").hidden = true;
   dropzone.classList.remove("has-file");
   setFileError("");
-  $("btn-generate").disabled = true;
+  syncCountUI();
 }
 
 async function selectFile(file) {
@@ -266,7 +318,7 @@ async function selectFile(file) {
   $("dropzone-body").hidden = true;
   $("file-info").hidden = false;
   dropzone.classList.add("has-file");
-  $("btn-generate").disabled = false;
+  syncCountUI();
 }
 
 function setFileError(msg) {
@@ -295,34 +347,40 @@ async function countPdfPages(file) {
 $("create-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (!state.file) return;
+  const count = readCount();
+  if (count == null) {
+    toast(`問題数は${MIN_QUESTIONS}〜${MAX_QUESTIONS}の整数で指定してください`, true);
+    return countInput.focus();
+  }
 
   const form = new FormData(e.target);
   const options = {
-    count: Number(form.get("count")),
+    count,
     type: form.get("type"),
     difficulty: form.get("difficulty"),
   };
   const titleInput = $("title-input").value.trim();
   const { file } = state.file;
 
-  let storagePath = null;
+  let uploadPromise = Promise.resolve(null);
   try {
     const uid = requireUser();
     if (!GEMINI_API_KEY || GEMINI_API_KEY === "YOUR_API_KEY") {
       throw new Error("firebase-config.js に GEMINI_API_KEY が設定されていません。");
     }
 
-    showLoading("PDFをアップロードしています…");
-    storagePath = `users/${uid}/pdfs/${Date.now()}_${sanitizeFileName(file.name)}`;
-    await uploadBytes(ref(storage, storagePath), file, { contentType: "application/pdf" });
+    // PDFの保存（任意）はAI生成と並行して行い、失敗しても生成は続ける
+    uploadPromise = uploadPdf(uid, file);
 
     showLoading("AIがPDFを読み込んで問題を作っています…");
     const base64 = await fileToBase64(file);
     const raw = await generateWithGemini(base64, options);
-    const questions = normalizeQuestions(raw, options.type);
+    const questions = normalizeQuestions(raw, options.type)
+      .slice(0, options.count === "all" ? COMPREHENSIVE_MAX : options.count);
     if (questions.length === 0) throw new Error("問題を生成できませんでした。PDFの内容やページ範囲を見直してください。");
 
     showLoading("クイズを保存しています…");
+    const storagePath = await uploadPromise;
     const title = titleInput || String(raw.title || "").trim() || file.name.replace(/\.pdf$/i, "");
     const quiz = await saveQuiz({
       ownerId: uid,
@@ -335,7 +393,9 @@ $("create-form").addEventListener("submit", async (e) => {
     }, questions);
 
     hideLoading();
-    if (questions.length < options.count) {
+    if (options.count === "all") {
+      toast(`PDFの内容から ${questions.length}問を生成しました`);
+    } else if (questions.length < options.count) {
       toast(`${options.count}問中 ${questions.length}問を生成しました`);
     }
     startQuiz(quiz, quiz.questions);
@@ -344,9 +404,27 @@ $("create-form").addEventListener("submit", async (e) => {
     console.error(err);
     toast(err.message, true);
     // 生成に失敗したら、アップロード済みのPDFを片付ける
-    if (storagePath) deleteObject(ref(storage, storagePath)).catch(() => {});
+    uploadPromise.then((path) => {
+      if (path) deleteObject(ref(storage, path)).catch(() => {});
+    });
   }
 });
+
+// Firebase Storage が未作成（無料のSparkプランなど）の場合は保存をスキップする。
+// 一度失敗したら、ページを開き直すまで再試行しない。
+let storageUnavailable = false;
+async function uploadPdf(uid, file) {
+  if (storageUnavailable) return null;
+  const path = `users/${uid}/pdfs/${Date.now()}_${sanitizeFileName(file.name)}`;
+  try {
+    await uploadBytes(ref(storage, path), file, { contentType: "application/pdf" });
+    return path;
+  } catch (err) {
+    storageUnavailable = true;
+    console.warn(`PDFを保存できませんでした（${err.code ?? err.message}）。クイズのみ保存します。`, err);
+    return null;
+  }
+}
 
 // ---------- Gemini ----------
 function buildPrompt({ count, type, difficulty }) {
@@ -375,7 +453,14 @@ function buildPrompt({ count, type, difficulty }) {
 - 赤字が足りない場合のみ、赤字以外の重要事項から残りの問題を作る。赤字がない場合は通常どおり作る。
 
 条件:
-- 問題数: ${count}問（内容が足りない場合は作れる分だけ）
+${count === "all"
+    ? `- 問題数: 指定なし（網羅モード）。PDFに含まれる学習上の重要事項を、漏れなくすべて出題する。
+  - 赤字がある場合は、赤字の語句1つにつき1問を作り、すべての赤字を出題する（同じ語句が複数回出る場合は1問にまとめる）。
+  - 赤字がない場合は、重要語句・定義・人物・年代・公式・因果関係などを1項目1問として、PDF全体を網羅する。
+  - ページの最初から最後まで、教材に出てくる順に出題する。
+  - 水増しのための些末な問題や、同じ内容の言い換え問題は作らない。
+  - 最大${COMPREHENSIVE_MAX}問まで。超える場合は重要度の高いものを優先する。`
+    : `- 問題数: ${count}問（内容が足りない場合は作れる分だけ）`}
 - 難易度: ${level}
 ${format}
 - PDF内の図表・数式・太字・まとめ欄も読み取り、学習上重要なポイントを優先して出題する。
@@ -411,10 +496,14 @@ function buildSchema(type) {
 }
 
 async function generateWithGemini(base64, options) {
-  const res = await fetch(
+  let res;
+  try {
+    res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
     {
       method: "POST",
+      // 網羅モードは出力が長くなるため待ち時間を延ばす
+      signal: AbortSignal.timeout(options.count === "all" ? GEMINI_TIMEOUT_MS * 2 : GEMINI_TIMEOUT_MS),
       headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
       body: JSON.stringify({
         contents: [{
@@ -431,7 +520,13 @@ async function generateWithGemini(base64, options) {
         },
       }),
     },
-  );
+    );
+  } catch (err) {
+    if (err.name === "TimeoutError") {
+      throw new Error("AIの応答が時間内に返りませんでした。ページ数や問題数を減らして再度お試しください。");
+    }
+    throw new Error(`AIに接続できませんでした: ${err.message}`);
+  }
 
   if (!res.ok) {
     let detail = "";
@@ -494,7 +589,9 @@ async function saveQuiz(meta, questions) {
     batch.set(qRef, data);
     return { id: qRef.id, ...data };
   });
-  await batch.commit();
+  // Firestore はサーバーに届かないと書き込み完了を待ち続けるため、時間で打ち切る
+  await withTimeout(batch.commit(), SAVE_TIMEOUT_MS,
+    "クイズを保存できませんでした。Firebaseコンソールで Firestore Database を作成し、ルールを公開しているか確認してから、ページを再読み込みしてください。");
   return { id: quizRef.id, ...meta, lastAccuracy: null, questions: saved };
 }
 
@@ -708,6 +805,98 @@ $("btn-retry-wrong").addEventListener("click", () => {
   startQuiz(p.quiz, p.allQuestions, ids);
 });
 
+$("btn-result-pdf").addEventListener("click", () => {
+  const p = state.play;
+  exportPdf(p.quiz, p.allQuestions);
+});
+
+// ---------- PDF出力 ----------
+// ブラウザの印刷機能で「PDFに保存」する。日本語フォントを別途読み込まずに済み、スマホでも使える。
+async function exportPdf(quiz, preloaded) {
+  let questions = preloaded;
+  if (!questions) {
+    showLoading("PDFを準備しています…");
+    try {
+      questions = await fetchQuestions(quiz.id);
+    } catch (err) {
+      return toast(`問題の取得に失敗しました: ${err.message}`, true);
+    } finally {
+      hideLoading();
+    }
+  }
+  if (!questions.length) return toast("出力できる問題がありません", true);
+
+  renderPrintArea(quiz, questions);
+
+  // 保存時のファイル名にはページタイトルが使われる
+  const originalTitle = document.title;
+  document.title = `${quiz.title}_問題と解答`.replace(/[\\/:*?"<>|]/g, "_");
+  const cleanup = () => {
+    document.title = originalTitle;
+    $("print-area").replaceChildren();
+    window.removeEventListener("afterprint", cleanup);
+  };
+  window.addEventListener("afterprint", cleanup);
+  window.print();
+}
+
+function renderPrintArea(quiz, questions) {
+  const area = $("print-area");
+  area.replaceChildren();
+
+  const metaText = [
+    TYPE_LABEL[quiz.type] ?? "4択",
+    `難易度：${DIFFICULTY_LABEL[quiz.difficulty] ?? quiz.difficulty}`,
+    `全${questions.length}問`,
+    quiz.sourceFileName ? `出典：${quiz.sourceFileName}` : "",
+  ].filter(Boolean).join("　｜　");
+
+  // 問題編
+  const qSection = el("section", "print-section");
+  const head = el("header", "print-head");
+  head.append(el("h1", "", quiz.title), el("p", "print-meta", metaText));
+  const nameRow = el("div", "print-name");
+  nameRow.append(el("span", "", "実施日　　　年　　月　　日"), el("span", "", "得点　　　／ " + questions.length));
+  head.append(nameRow);
+  qSection.append(head, el("h2", "", "問題"));
+
+  questions.forEach((q, i) => {
+    const item = el("div", "print-q");
+    const stem = el("p", "print-stem");
+    stem.append(el("span", "print-num", `問${i + 1}`), document.createTextNode(q.question));
+    item.append(stem);
+    if (q.type === "multiple_choice") {
+      const ol = el("ol", "print-choices");
+      q.choices.forEach((c) => ol.append(el("li", "", c)));
+      item.append(ol);
+    } else {
+      item.append(el("div", "print-blank", "答："));
+    }
+    qSection.append(item);
+  });
+
+  // 解答・解説編（改ページ）
+  const aSection = el("section", "print-section print-answers");
+  aSection.append(el("h2", "", `解答・解説　—　${quiz.title}`));
+  questions.forEach((q, i) => {
+    const item = el("div", "print-a");
+    const ans = el("p", "print-answer");
+    ans.append(el("span", "print-num", `問${i + 1}`));
+    if (q.type === "multiple_choice") {
+      const idx = q.choices.indexOf(q.correctAnswer);
+      ans.append(document.createTextNode(`正解：${idx >= 0 ? `(${idx + 1}) ` : ""}${q.correctAnswer}`));
+    } else {
+      ans.append(document.createTextNode(`正解：${q.correctAnswer}`));
+    }
+    item.append(ans);
+    item.append(el("p", "print-q-ref", q.question));
+    if (q.explanation) item.append(el("p", "print-exp", q.explanation));
+    aSection.append(item);
+  });
+
+  area.append(qSection, aSection);
+}
+
 // ---------- ユーティリティ ----------
 function el(tag, className = "", text) {
   const node = document.createElement(tag);
@@ -721,6 +910,14 @@ function normalizeAnswer(s) {
     .normalize("NFKC")
     .toLowerCase()
     .replace(/[\s、。,.・「」『』()（）[\]【】"'“”‘’]/g, "");
+}
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 function shuffle(arr) {

@@ -70,14 +70,23 @@
           <input type="text" id="title-input" maxlength="80" placeholder="例：歴史 第3章 まとめ">
         </div>
 
-        <fieldset class="field">
-          <legend>問題数</legend>
-          <div class="segmented">
-            <label><input type="radio" name="count" value="5"><span>5問</span></label>
-            <label><input type="radio" name="count" value="10" checked><span>10問</span></label>
-            <label><input type="radio" name="count" value="15"><span>15問</span></label>
+        <div class="field">
+          <label for="count-input">問題数</label>
+          <div class="count-row">
+            <div class="count-input">
+              <input type="number" id="count-input" name="count" value="10" min="1" max="50" step="1" inputmode="numeric" required>
+              <span>問</span>
+            </div>
+            <div class="count-presets" id="count-presets">
+              <button type="button" class="btn btn-ghost btn-sm" data-count="5">5</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-count="10">10</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-count="20">20</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-count="30">30</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-count="all" aria-pressed="false">網羅的に</button>
+            </div>
           </div>
-        </fieldset>
+          <p class="muted small" id="count-note"></p>
+        </div>
 
         <fieldset class="field">
           <legend>出題形式</legend>
@@ -147,6 +156,7 @@
         <div class="result-actions">
           <button class="btn btn-primary" id="btn-retry" type="button">もう一度解く</button>
           <button class="btn btn-secondary" id="btn-retry-wrong" type="button">間違えた問題だけ解く</button>
+          <button class="btn btn-ghost" id="btn-result-pdf" type="button">PDFで出力</button>
           <button class="btn btn-ghost" type="button" data-go="home">一覧へ戻る</button>
         </div>
       </div>
@@ -165,5 +175,8 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
+
+  <!-- PDF出力（印刷）用。画面には表示しない -->
+  <div class="print-area" id="print-area" aria-hidden="true"></div>
 </body>
 </html>

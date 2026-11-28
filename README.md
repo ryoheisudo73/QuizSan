@@ -18,7 +18,7 @@
 2. Firebaseコンソールで次を有効にする。
    - Authentication → ログイン方法 → **匿名**（必須）と **Google**（任意）
    - Cloud Firestore
-   - Storage
+   - Storage（任意。新規作成にはBlazeプランが必要。未作成でも動き、その場合は元のPDFを保存せずクイズだけを保存します）
 3. 設定ファイルを作成して値を記入する。
    ```sh
    cp firebase-config.example.js firebase-config.js
@@ -30,7 +30,8 @@
    npm i -g firebase-tools
    firebase login
    firebase use --add
-   firebase deploy --only firestore:rules,storage
+   firebase deploy --only firestore:rules          # Storageを使わない場合
+   firebase deploy --only firestore:rules,storage  # Storageを作成した場合
    ```
 5. ローカルで起動する（ES Modulesのため `file://` では動きません）。
    ```sh
