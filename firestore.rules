@@ -1,0 +1,30 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+
+    // クイズセット：作成者本人のみ
+    match /quizzes/{quizId} {
+      allow read, delete: if signedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if signedIn() && request.resource.data.ownerId == request.auth.uid;
+      allow update: if signedIn()
+        && resource.data.ownerId == request.auth.uid
+        && request.resource.data.ownerId == resource.data.ownerId;
+
+      // 各問題：親のクイズセットの作成者のみ
+      // （作成時は同じバッチで親を作るため getAfter、削除時は親も同時に消すため get を使う）
+      match /questions/{questionId} {
+        allow read, delete: if signedIn()
+          && get(/databases/$(database)/documents/quizzes/$(quizId)).data.ownerId == request.auth.uid;
+        allow create, update: if signedIn()
+          && getAfter(/databases/$(database)/documents/quizzes/$(quizId)).data.ownerId == request.auth.uid;
+      }
+    }
+
+    // 学習履歴：本人のみ（作成後の改変は不可）
+    match /attempts/{attemptId} {
+      allow read, delete: if signedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if signedIn() && request.resource.data.ownerId == request.auth.uid;
+    }
+  }
+}

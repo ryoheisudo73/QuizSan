@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>QuizSan（クイズさん）</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <button class="brand" id="brand" type="button" aria-label="ホームへ">
+      <span class="brand-mark">Q</span>
+      <span class="brand-name">QuizSan</span>
+    </button>
+    <div class="auth" id="auth">
+      <span class="auth-status" id="auth-status">接続中…</span>
+      <button class="btn btn-ghost btn-sm" id="btn-login" type="button" hidden>Googleでログイン</button>
+      <button class="btn btn-ghost btn-sm" id="btn-logout" type="button" hidden>ログアウト</button>
+    </div>
+  </header>
+
+  <div class="fatal" id="fatal" hidden></div>
+
+  <main class="container">
+    <!-- ホーム / 問題集一覧 -->
+    <section class="view" id="view-home">
+      <div class="home-head">
+        <div>
+          <h1>問題集</h1>
+          <p class="muted">PDFから作ったクイズで、くり返し復習しましょう。</p>
+        </div>
+        <button class="btn btn-primary" id="btn-new" type="button">＋ 新しいPDFからクイズを作る</button>
+      </div>
+      <div class="quiz-list" id="quiz-list"></div>
+      <div class="empty" id="quiz-empty" hidden>
+        <p>まだクイズがありません。</p>
+        <p class="muted">参考書・問題集のPDFをアップロードして、最初のクイズを作りましょう。</p>
+      </div>
+      <p class="muted center" id="quiz-loading">読み込み中…</p>
+    </section>
+
+    <!-- PDFアップロード・生成設定 -->
+    <section class="view" id="view-create" hidden>
+      <button class="link-back" type="button" data-go="home">← 一覧へ戻る</button>
+      <h1>新しいクイズを作る</h1>
+
+      <form id="create-form" class="panel" novalidate>
+        <label class="dropzone" id="dropzone" for="file-input">
+          <input type="file" id="file-input" accept="application/pdf,.pdf" hidden>
+          <div class="dropzone-body" id="dropzone-body">
+            <div class="dropzone-icon" aria-hidden="true">PDF</div>
+            <p><strong>PDFをドラッグ＆ドロップ</strong></p>
+            <p class="muted">またはクリックしてファイルを選択</p>
+            <p class="muted small" id="limit-note"></p>
+          </div>
+          <div class="file-info" id="file-info" hidden>
+            <div class="dropzone-icon" aria-hidden="true">PDF</div>
+            <div class="file-meta">
+              <p class="file-name" id="file-name"></p>
+              <p class="muted small" id="file-detail"></p>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btn-clear-file" type="button">変更</button>
+          </div>
+        </label>
+        <p class="error-text" id="file-error" hidden></p>
+
+        <div class="field">
+          <label for="title-input">タイトル <span class="muted small">（空欄ならAIが提案）</span></label>
+          <input type="text" id="title-input" maxlength="80" placeholder="例：歴史 第3章 まとめ">
+        </div>
+
+        <fieldset class="field">
+          <legend>問題数</legend>
+          <div class="segmented">
+            <label><input type="radio" name="count" value="5"><span>5問</span></label>
+            <label><input type="radio" name="count" value="10" checked><span>10問</span></label>
+            <label><input type="radio" name="count" value="15"><span>15問</span></label>
+          </div>
+        </fieldset>
+
+        <fieldset class="field">
+          <legend>出題形式</legend>
+          <div class="segmented">
+            <label><input type="radio" name="type" value="multiple_choice" checked><span>4択問題</span></label>
+            <label><input type="radio" name="type" value="short_answer"><span>一問一答（記述）</span></label>
+          </div>
+        </fieldset>
+
+        <fieldset class="field">
+          <legend>難易度</legend>
+          <div class="segmented">
+            <label><input type="radio" name="difficulty" value="basic"><span>基礎</span></label>
+            <label><input type="radio" name="difficulty" value="standard" checked><span>標準</span></label>
+            <label><input type="radio" name="difficulty" value="advanced"><span>応用</span></label>
+          </div>
+        </fieldset>
+
+        <p class="notice small">
+          市販の参考書・問題集は私的利用の範囲でご利用ください。作成したクイズと元PDFはあなたのアカウントにのみ保存され、共有されません。
+        </p>
+
+        <button class="btn btn-primary btn-block" id="btn-generate" type="submit" disabled>生成開始</button>
+      </form>
+    </section>
+
+    <!-- クイズ演習 -->
+    <section class="view" id="view-play" hidden>
+      <div class="play-head">
+        <button class="link-back" type="button" id="btn-quit">← 中断</button>
+        <span class="muted small" id="play-title"></span>
+      </div>
+      <div class="progress">
+        <div class="progress-label"><span id="progress-text">1 / 10 問目</span></div>
+        <div class="progress-track"><div class="progress-bar" id="progress-bar"></div></div>
+      </div>
+
+      <article class="panel question-card">
+        <p class="question-text" id="question-text"></p>
+
+        <div class="choices" id="choices"></div>
+
+        <form class="short-answer" id="short-form" hidden>
+          <input type="text" id="short-input" autocomplete="off" placeholder="答えを入力">
+          <button class="btn btn-primary" type="submit">解答する</button>
+        </form>
+
+        <div class="feedback" id="feedback" hidden>
+          <div class="feedback-head">
+            <span class="badge" id="feedback-badge"></span>
+            <span class="feedback-label" id="feedback-label"></span>
+            <button class="btn btn-ghost btn-sm" id="btn-override" type="button" hidden></button>
+          </div>
+          <p class="feedback-answer" id="feedback-answer"></p>
+          <p class="feedback-explanation" id="feedback-explanation"></p>
+          <button class="btn btn-primary btn-block" id="btn-next" type="button">次の問題へ</button>
+        </div>
+      </article>
+    </section>
+
+    <!-- 結果 -->
+    <section class="view" id="view-result" hidden>
+      <div class="panel result-card">
+        <p class="muted" id="result-title"></p>
+        <p class="result-score"><span id="result-score">0</span><span class="result-total"> / <span id="result-total">0</span>問正解</span></p>
+        <p class="result-rate" id="result-rate"></p>
+        <div class="result-actions">
+          <button class="btn btn-primary" id="btn-retry" type="button">もう一度解く</button>
+          <button class="btn btn-secondary" id="btn-retry-wrong" type="button">間違えた問題だけ解く</button>
+          <button class="btn btn-ghost" type="button" data-go="home">一覧へ戻る</button>
+        </div>
+      </div>
+      <h2 id="wrong-heading">間違えた問題</h2>
+      <div class="wrong-list" id="wrong-list"></div>
+    </section>
+  </main>
+
+  <!-- 生成中ローディング -->
+  <div class="overlay" id="loading" hidden>
+    <div class="loading-box" role="status" aria-live="polite">
+      <div class="spinner" aria-hidden="true"></div>
+      <p id="loading-text">処理中…</p>
+      <p class="muted small">PDFの内容によっては1分ほどかかります</p>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+</body>
+</html>
